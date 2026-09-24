@@ -1,12 +1,25 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "builds": [
-    { "src": "api/index.py", "use": "@vercel/python" }
+    {
+      "src": "api/index.py",
+      "use": "@vercel/python"
+    }
   ],
   "routes": [
-    { "src": "/(.*)", "dest": "api/index.py" }
+    {
+      "src": "/(.*)",
+      "dest": "api/index.py"
+    }
   ],
   "crons": [
-    { "path": "/api/sync/cron", "schedule": "0 22 * * *" }
+    {
+      "path": "/api/sync/cron",
+      "schedule": "0 22 * * *"
+    },
+    {
+      "path": "/api/sync/cron?dias=5",
+      "schedule": "30 9 * * *"
+    }
   ]
 }

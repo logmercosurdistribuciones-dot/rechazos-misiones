@@ -300,3 +300,104 @@ def mensual(
         }
     finally:
         conn.close()
+
+
+# Ventana movil del cron (`/api/sync/cron?dias=5`): un dia adentro de esa
+# ventana todavia se re-sincroniza y su numero puede cambiar, porque Chess
+# registra rechazos varios dias despues del reparto.
+VENTANA_SYNC_DIAS = 5
+
+
+@router.get("/diario")
+def diario(
+    fecha_desde: Optional[str] = Query(None),
+    fecha_hasta: Optional[str] = Query(None),
+):
+    """Serie DIARIA del % de rechazo en HL, con el criterio oficial de /mensual
+    (denominador `reparto`, vista `todos`, sin refacturaciones).
+
+    La consume la app DPO de Misiones (matinal, árbol de KPI, «Cómo venimos»)
+    para que el rechazo sea el MISMO número en todas las pantallas. El mes se
+    arma sumando HL de los dos lados (no promediando los % diarios): así el
+    total del período coincide con la solapa 2.
+    """
+    hoy = date.today()
+    desde = fecha_desde or date(hoy.year, hoy.month, 1).isoformat()
+    hasta = fecha_hasta or hoy.isoformat()
+
+    w_r, p_r = _where_rechazos("TODO", desde, hasta, None, None, None, "todos",
+                               solo_reparto=True)
+    w_v, p_v = _where_ventas("TODO", desde, hasta, None, None)
+
+    conn = get_conn()
+    try:
+        cur = dict_cursor(conn)
+        cur.execute(f"""
+            SELECT fecha::text AS fecha, COUNT(*) AS lineas,
+                   COALESCE(SUM(bultos_rechazados), 0) AS bultos,
+                   COALESCE(SUM(hl_rechazados), 0)     AS hl
+            FROM rechazos{w_r}
+            GROUP BY 1 ORDER BY 1""", p_r)
+        rech = {r["fecha"]: r for r in cur.fetchall()}
+
+        cur.execute(f"""
+            SELECT fecha::text AS fecha,
+                   COALESCE(SUM(bultos_reparto), 0) AS venta_bultos_reparto,
+                   COALESCE(SUM(hl_reparto), 0)     AS venta_hl_reparto
+            FROM ventas_dia{w_v}
+            GROUP BY 1 ORDER BY 1""", p_v)
+        venta = {r["fecha"]: r for r in cur.fetchall()}
+
+        cur.execute("""
+            SELECT fecha::text AS fecha, MAX(ended_at) AS ultima_sync
+            FROM sync_log
+            WHERE fuente = 'CHESS' AND estado = 'ok' AND fecha >= %s AND fecha <= %s
+            GROUP BY 1""", [desde, hasta])
+        syncs = {r["fecha"]: r["ultima_sync"] for r in cur.fetchall()}
+
+        dias = []
+        for f in sorted(set(rech) | set(venta)):
+            r = rech.get(f, {})
+            v = venta.get(f, {})
+            hl = float(r.get("hl", 0) or 0)
+            den = float(v.get("venta_hl_reparto", 0) or 0)
+            ult = syncs.get(f)
+            dias.append({
+                "fecha": f,
+                "lineas": r.get("lineas", 0),
+                "bultos": float(r.get("bultos", 0) or 0),
+                "hl": hl,
+                "venta_bultos_reparto": float(v.get("venta_bultos_reparto", 0) or 0),
+                "venta_hl_reparto": den,
+                "pct_hl": _pct(hl, den),
+                "ultima_sync": ult.isoformat() if ult else None,
+            })
+
+        # Motivos del período, sobre el mismo denominador total.
+        cur.execute(f"""
+            SELECT motivo, COUNT(*) AS lineas,
+                   COALESCE(SUM(bultos_rechazados), 0) AS bultos,
+                   COALESCE(SUM(hl_rechazados), 0)     AS hl
+            FROM rechazos{w_r}
+            GROUP BY 1 ORDER BY hl DESC""", p_r)
+        den_total = sum(d["venta_hl_reparto"] for d in dias)
+        hl_total = sum(d["hl"] for d in dias)
+        por_motivo = [{
+            "motivo": m["motivo"], "lineas": m["lineas"],
+            "bultos": float(m["bultos"] or 0), "hl": float(m["hl"] or 0),
+            "pct_hl": _pct(m["hl"], den_total),
+            "imputable": "ventas" if m["motivo"] in MOTIVOS_VENTAS else "distribucion",
+        } for m in cur.fetchall()]
+
+        return {
+            "criterio": "HL rechazados ÷ HL repartidos en camión propio, sin refacturaciones",
+            "fecha_desde": desde, "fecha_hasta": hasta,
+            "objetivo_pct": OBJETIVO_PCT,
+            "ventana_sync_dias": VENTANA_SYNC_DIAS,
+            "total": {"hl": hl_total, "venta_hl_reparto": den_total,
+                      "pct_hl": _pct(hl_total, den_total)},
+            "dias": dias,
+            "por_motivo": por_motivo,
+        }
+    finally:
+        conn.close()
